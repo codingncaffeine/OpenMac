@@ -255,3 +255,56 @@ TEST_CASE("030 overlap timing: the processor works on while the 68882 calculates
     CHECK(clocks(4, true) < clocks(4, false));
     CHECK(clocks(4, false) > clocks(0, false));        // with overlap timing off, nothing runs beside it
 }
+
+TEST_CASE("030 overlap timing: a long word across a boundary takes two bus cycles") {
+    // The same instructions with A3 at a long word and two bytes past one;
+    // every bus cycle takes four clocks.
+    const auto clocks = [](std::initializer_list<u16> words, u32 address, int instructions,
+                           u32 cacr = kInstructionCacheOn) {
+        Overlap030 f;
+        f.cpu.cacr = cacr;
+        f.code(words);
+        f.bus.wait = 2;
+        int last = 0;
+        for (int pass = 0; pass < 2; ++pass) {      // the second one from the caches
+            f.stage();
+            f.cpu.a[3] = address;
+            last = f.run(instructions);
+        }
+        return last;
+    };
+    const auto more = [&](std::initializer_list<u16> words, int instructions,
+                          u32 cacr = kInstructionCacheOn) {
+        return clocks(words, 0x3002, instructions, cacr) - clocks(words, 0x3000, instructions, cacr);
+    };
+    CHECK(more({0x2613, 0xD683}, 2) == 4);              // MOVE.L (A3),D3 / ADD.L D3,D3
+    CHECK(more({0x2683, 0x2C83, 0x2C83}, 3) == 4);      // MOVE.L D3,(A3) / MOVE.L D3,(A6) twice
+    CHECK(more({0x3613, 0xD683}, 2) == 0);              // MOVE.W (A3),D3 crosses nothing
+    CHECK(more({0xF213, 0x4800, 0xD683}, 2) == 3 * 4);  // FMOVE.X (A3),FP0: three long words
+    // Both halves in the data cache: a second look, not a bus cycle.
+    CHECK(more({0x2613, 0xD683}, 2, kInstructionCacheOn | kDataCacheOn) == 1);
+}
+
+TEST_CASE("030 overlap timing: a chain of register operations in the 68882") {
+    // Clocks an instruction once the chain is running, from the manual's
+    // tables: each takes its successor's operand while it still calculates.
+    const auto each = [](std::initializer_list<u16> commands) {
+        Overlap030 f;
+        u32 at = kCode;
+        constexpr int kRounds = 8;
+        for (int i = 0; i < kRounds; ++i)
+            for (u16 command : commands) { f.bus.put16(at, 0xF200); f.bus.put16(at + 2, command); at += 4; }
+        const int n = static_cast<int>(commands.size());
+        f.stage();
+        (void)f.run(kRounds * n);                       // into the instruction cache
+        f.stage();
+        (void)f.run(2 * n);
+        return f.run((kRounds - 2) * n) / ((kRounds - 2) * n);
+    };
+    CHECK(each({0x00A3}) == 60);                            // FMUL.X FP0,FP1
+    CHECK(each({0x00A0}) == 90);                            // FDIV.X FP0,FP1
+    // FADD, FSUB, FCMP and FMOVE, on one register and on four: a comparison
+    // leaves no result to wait for, so both run alike.
+    CHECK(each({0x00A2, 0x00A8, 0x00B8, 0x0080}) == 30);
+    CHECK(each({0x00A2, 0x09A8, 0x1BB8, 0x1280}) == 30);
+}

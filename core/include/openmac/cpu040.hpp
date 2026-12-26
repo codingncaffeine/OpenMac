@@ -366,6 +366,9 @@ private:
     int operandStage030(int head, int tail, int cycles);
     void flushFetch030();
     void noteAccess030();
+    struct Split030 { int accesses = 0; };
+    Split030 beginSplit030();
+    void endSplit030(const Split030& split, bool write);
     int settleTiming030(int cycles);
     u16 fetchWord030(u32 at, u32 fc);
     int fetchLong030(FetchedLong030& into, u32 where, u32 fc);
@@ -393,6 +396,10 @@ private:
     int fetchCount030_ = 0;
     int fetchPenalty030_ = 0;      // clocks beyond two of all those cycles
     int dataAccesses030_ = 0;
+    int splitClocks030_ = 0;       // clocks operands across a long word's boundary took more
+    int cachePieces030_ = 0;       // such an operand's pieces: from the data cache,
+    int busPieces030_ = 0;         // from the bus,
+    int piecePenalty030_ = 0;      // and the clocks beyond two of their cycles
     int accessPenalty030_[3]{};    // clocks beyond two up to each of the first
     int storeGaps030_ = 0;         // clocks a run of stores waits between them
     bool fetchLast030_ = false;    // the operation's own fetch follows its write

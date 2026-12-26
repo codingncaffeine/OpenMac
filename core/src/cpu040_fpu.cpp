@@ -410,7 +410,8 @@ int fpMoveOutCycles68882(int fmt, bool mpuDataRegister) {
 // The head and tail of an arithmetic operation in the 68882 (table 8-3): its
 // operand is taken and converted under the end of the one before, and the
 // processor is let go for the calculation. The tables' totals hold a fetch of
-// three clocks, which is counted apart. `address` is the operand's address
+// three clocks, which is counted apart; between registers a chain of them runs
+// only a clock faster than the totals say. `address` is the operand's address
 // time, `format` its format, -1 a register.
 int CpuOps040::fpArithmeticTime030(M68040& c, int opmode, int format, int source, int target,
                                    bool dataRegister, int address, int clocks) {
@@ -436,8 +437,9 @@ int CpuOps040::fpArithmeticTime030(M68040& c, int opmode, int format, int source
     }
     c.fpuHead030_ = head - (dataRegister ? 5 : 0) + address;
     c.fpuTail030_ = std::max(tail, 0);
-    c.fpuTarget030_ = 1 << target;
-    return clocks + address - 3;
+    // A comparison writes no register that a later one could wait for.
+    c.fpuTarget030_ = opmode == 0x38 || opmode == 0x3A ? 0 : 1 << target;
+    return clocks + address - (format < 0 ? 1 : 3);
 }
 
 // A register stored: beside the last operation unless it is that one's

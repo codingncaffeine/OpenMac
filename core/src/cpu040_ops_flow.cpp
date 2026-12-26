@@ -102,6 +102,7 @@ int CpuOps040::opRte(M68040& c, u16) {
         const u16 newSR  = c.rd16(c.a[7]);
         const u32 newPC  = c.rd32(c.a[7] + 2);
         const u16 fmtVec = c.rd16(c.a[7] + 6);
+        c.splitClocks030_ = 0;   // the table counts the frame's reads as they come (11.6.18)
         const int fmt = (fmtVec >> 12) & 0xF;
         switch (fmt) {
         case 0x0:

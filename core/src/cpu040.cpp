@@ -724,6 +724,8 @@ u32 M68040::dataRead030(u32 addr, int size) {
     const u32 v = readCached030(addr, size, fc, false);
     readPenalty030_ = bus_.pendingCyclePenalty() - searchPenalty030_ - before;
     readHit030_ = cacheStats030_.dataHits != hits;
+    ++(readHit030_ ? cachePieces030_ : busPieces030_);
+    piecePenalty030_ += readPenalty030_;
     noteAccess030();
     lastAccessWrite030_ = false;
     return v;
@@ -738,7 +740,34 @@ void M68040::dataWrite030(u32 addr, u32 value, int size) {
     const int before = bus_.pendingCyclePenalty() - searchPenalty030_;
     writeCached030(addr, value, size, fc);
     writePenalty030_ = bus_.pendingCyclePenalty() - searchPenalty030_ - before;
+    ++busPieces030_;
+    piecePenalty030_ += writePenalty030_;
     lastAccessWrite030_ = true;
+    noteAccess030();
+}
+
+// An operand that crosses a long word's boundary is two bus cycles, the
+// second as long as any other (MC68030UM 7.2.2, figure 7-16), or a second
+// look into the data cache, which takes a clock. To the instruction's time it
+// is one operand with a longer cycle.
+M68040::Split030 M68040::beginSplit030() {
+    Split030 split;
+    split.accesses = dataAccesses030_;
+    if (overlapTiming030_) cachePieces030_ = busPieces030_ = piecePenalty030_ = 0;
+    return split;
+}
+
+void M68040::endSplit030(const Split030& split, bool write) {
+    if (!overlapTiming030_) return;
+    const int extra = cachePieces030_ > 0 ? 1 : 2;
+    splitClocks030_ += extra;
+    if (write) {
+        writePenalty030_ = piecePenalty030_ + extra;
+    } else {
+        readHit030_ = busPieces030_ == 0;
+        readPenalty030_ = piecePenalty030_ + extra;
+    }
+    dataAccesses030_ = split.accesses;
     noteAccess030();
 }
 
@@ -768,14 +797,19 @@ u16 M68040::rd16(u32 addr) {
 
 u32 M68040::rd32(u32 addr) {
     if (addr & 3) {
+        const Split030 split = beginSplit030();
+        u32 v;
         if ((addr & 1) == 0) {
             const u32 hi = rd16(addr);
-            return (hi << 16) | rd16(addr + 2);
+            v = (hi << 16) | rd16(addr + 2);
+        } else {
+            const u32 b0 = rd8(addr);
+            const u32 w  = rd16(addr + 1);
+            const u32 b3 = rd8(addr + 3);
+            v = (b0 << 24) | (w << 8) | b3;
         }
-        const u32 b0 = rd8(addr);
-        const u32 w  = rd16(addr + 1);
-        const u32 b3 = rd8(addr + 3);
-        return (b0 << 24) | (w << 8) | b3;
+        endSplit030(split, false);
+        return v;
     }
     if (is68030()) return dataRead030(addr, 2);
     const u32 pa = translate(addr, false, false);
@@ -819,6 +853,7 @@ void M68040::wr16(u32 addr, u16 v) {
 
 void M68040::wr32(u32 addr, u32 v) {
     if (addr & 3) {
+        const Split030 split = beginSplit030();
         if ((addr & 1) == 0) {
             wr16(addr, static_cast<u16>(v >> 16));
             wr16(addr + 2, static_cast<u16>(v & 0xFFFF));
@@ -827,6 +862,7 @@ void M68040::wr32(u32 addr, u32 v) {
             wr16(addr + 1, static_cast<u16>((v >> 8) & 0xFFFF));
             wr8(addr + 3, static_cast<u8>(v & 0xFF));
         }
+        endSplit030(split, true);
         return;
     }
     if (is68030()) {
@@ -1115,7 +1151,7 @@ int M68040::operandStage030(int head, int tail, int cycles) {
 void M68040::noteAccess030() {
     if (dataAccesses030_ < 3)
         accessPenalty030_[dataAccesses030_] =
-            bus_.pendingCyclePenalty() - searchPenalty030_ - fetchPenalty030_;
+            bus_.pendingCyclePenalty() - searchPenalty030_ - fetchPenalty030_ + splitClocks030_;
     ++dataAccesses030_;
 }
 
@@ -1150,7 +1186,8 @@ void M68040::stage030(bool plusOpHead, int head, int tail, int cycles, int base,
 int M68040::settleTiming030(int cycles) {
     constexpr int kNever = -100000;
     const int all = bus_.pendingCyclePenalty() - searchClocks030_;
-    const int dataPenalty = bus_.pendingCyclePenalty() - searchPenalty030_ - fetchPenalty030_;
+    const int dataPenalty = bus_.pendingCyclePenalty() - searchPenalty030_ - fetchPenalty030_ +
+                            splitClocks030_;
     const int words = std::min(fetchCount030_, kFetchWords030);
     int tailBefore = prevTail030_;
     int fetchEnd = prevFetch030_ > 0 ? prevFetch030_ : kNever;
@@ -1162,8 +1199,9 @@ int M68040::settleTiming030(int cycles) {
         tailBefore = 0;
     }
     if (exception030_) {
-        // Exception processing overlaps nothing.
-        const int end = std::max(start, busFree) + cycles + dataPenalty;
+        // Exception processing overlaps nothing, and its table counts the
+        // frame's bus cycles as they come (11.6.17: four writes for four words).
+        const int end = std::max(start, busFree) + cycles + dataPenalty - splitClocks030_;
         prevTail030_ = 0;
         prevFetch030_ = 0;
         fpuBusy030_ = std::max(fpuBusy030_ - end, 0);
@@ -1286,6 +1324,7 @@ int M68040::step() {
     (void)bus_.takeCyclePenalty();
     searchClocks030_ = 0;
     searchPenalty030_ = 0;
+    splitClocks030_ = 0;
     if (halted) return 4;
 
     const int mask = (sr_ >> 8) & 7;
