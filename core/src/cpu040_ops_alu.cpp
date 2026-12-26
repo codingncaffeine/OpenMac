@@ -122,6 +122,7 @@ int CpuOps040::opAddxSubx(M68040& c, u16 op) {
     const u32 r = isAdd ? addFlags(c, s, t, size, true, true)
                         : subFlags(c, s, t, size, true, true);
     writeAt(c, dstAddr, r, size);
+    c.fetchLast030_ = true;
     return timed030(c, 2, 1, c.is68030() ? 9 : 3);
 }
 
@@ -261,12 +262,14 @@ int CpuOps040::opLogicImm(M68040& c, u16 op) {
     if ((op & 0x00FF) == 0x3C) { // to CCR
         const u32 imm = c.fetch16() & 0xFF;
         c.setCCR(static_cast<u8>(apply(imm, c.getSR() & 0x1F)));
+        c.refetch030_ = true;
         return timed030(c, 4, 0, c.is68030() ? 12 : 4);
     }
     if ((op & 0x00FF) == 0x7C) { // to SR (privileged)
         if (!flag(c, kS040)) return privilegeViolation(c);
         const u32 imm = c.fetch16();
         c.setSR(static_cast<u16>(apply(imm, c.getSR())));
+        c.refetch030_ = true;
         return timed030(c, 4, 0, c.is68030() ? 12 : 9);
     }
 

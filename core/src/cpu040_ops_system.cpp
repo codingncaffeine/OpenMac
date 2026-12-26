@@ -201,6 +201,8 @@ int CpuOps040::opMoves(M68040& c, u16 op) {
         // MC68030UM 11.6.7: the command extension word is part of a
         // calculate-immediate EA stage; the operation proper is 5 clocks for
         // Rn->EA and 7 for EA->Rn.
+        c.fetchLast030_ = toMem;
+        (void)timed030(c, toMem ? 2 : 3, toMem ? 1 : 0, 0);
         return (toMem ? 5 : 7) +
                eaCalcImmediateTime030(c, eaIndex(mode, reg));
     }

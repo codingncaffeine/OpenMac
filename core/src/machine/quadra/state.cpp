@@ -41,7 +41,9 @@ constexpr u32 k650StateVersion = 1;
 constexpr char k650StateMagic[8] = {'O', 'M', 'Q', '6', '5', '0', 'S', 'T'};
 constexpr u64 k650MaxRamBytes = 136ull * 1024ull * 1024ull;
 
-constexpr u32 kSe30StateVersion = 1;
+// 2: the instruction long words the processor holds, and all it leaves
+// running. Version 1 states still load.
+constexpr u32 kSe30StateVersion = 2;
 constexpr char kSe30StateMagic[8] = {'O', 'M', 'S', 'E', '3', '0', 'S', 'T'};
 constexpr u64 kSe30MaxRamBytes = 128ull * 1024ull * 1024ull;
 
@@ -613,7 +615,7 @@ public:
     static std::vector<u8> saveSe30(const Se30Machine& source) {
         Se30Machine& machine = const_cast<Se30Machine&>(source);
         StateWriter payload;
-        visitSe30(payload, machine);
+        visitSe30(payload, machine, kSe30StateVersion);
 
         u32 version = kSe30StateVersion;
         u32 headerBytes = 64;
@@ -665,7 +667,7 @@ public:
         header.u64v(payloadBytes);
         header.u64v(payloadHash);
         if (!header.ok()) return fail(header.error());
-        if (version != kSe30StateVersion)
+        if (version < 1 || version > kSe30StateVersion)
             return fail("unsupported Macintosh SE/30 saved-state version");
         if (headerBytes != 64 || endian != kEndianMarker)
             return fail("invalid Macintosh SE/30 saved-state header");
@@ -685,12 +687,12 @@ public:
         // Every section, length and sparse page is read once without touching
         // the machine, so a damaged file changes nothing.
         StateReader validator(payload, static_cast<std::size_t>(payloadBytes), false);
-        visitSe30(validator, machine);
+        visitSe30(validator, machine, version);
         if (!validator.ok()) return fail(validator.error());
         if (!validator.atEnd()) return fail("saved state has trailing payload data");
 
         StateReader reader(payload, static_cast<std::size_t>(payloadBytes), true);
-        visitSe30(reader, machine);
+        visitSe30(reader, machine, version);
         if (!reader.ok() || !reader.atEnd())
             return fail(reader.ok() ? "saved state has trailing payload data" : reader.error());
 
@@ -772,7 +774,7 @@ private:
     }
 
     template <typename Io>
-    static void visitSe30(Io& io, Se30Machine& m) {
+    static void visitSe30(Io& io, Se30Machine& m, u32 version) {
         section(io, fourcc('S', 'E', '3', '0'));
         io.sameU32(m.bankA_); io.sameU32(m.bankB_);
         io.sparse(m.ram_, kSe30MaxRamBytes);
@@ -783,7 +785,11 @@ private:
         io.u64v(m.secondAcc_); io.intv(m.secondPulseLines_);
         io.u32v(m.secondsUnanswered_);
         for (u32& value : m.unansweredAtFrame_) io.u32v(value);
-        io.u64v(m.serialFreeAt_); io.u64v(m.fetchesCounted_);
+        io.u64v(m.serialFreeAt_);
+        if (version < 2) {
+            u64 fetchesCounted = 0;
+            io.u64v(fetchesCounted);
+        }
         io.u64v(m.scsiPlainCycles_); io.u64v(m.scsiHandshakeCycles_);
         io.u32v(m.scsiHandshakeTimeouts_);
         io.boolv(m.floppyEjectPending_); io.boolv(m.floppyEjectAsked_);
@@ -791,9 +797,30 @@ private:
         io.sparse(m.audioOut_, kMaxSmallBlob);
         io.sparse(m.audioStereo_, kMaxSmallBlob);
         // What the last instruction's bus cycle left running under the next.
-        int tail = m.cpu_.pendingTail030();
-        io.intv(tail);
-        if (io.applying()) m.cpu_.setPendingTail030(tail);
+        int timing = m.cpu_.pendingTiming030();
+        io.intv(timing);
+        if (io.applying()) m.cpu_.setPendingTiming030(timing);
+        for (int i = 0; i < 2; ++i) {
+            M68040::FetchedLong030 held = m.cpu_.fetchedLong030(i);
+            if (version >= 2) {
+                io.u32v(held.at); io.u32v(held.fc);
+                io.u32v(held.data); io.boolv(held.valid);
+            } else {
+                held = {};
+            }
+            if (io.applying()) m.cpu_.fetchedLong030(i) = held;
+        }
+        int fpu = version >= 2 ? m.cpu_.pendingFpu030() : 0;
+        if (version >= 2) io.intv(fpu);
+        if (io.applying()) m.cpu_.setPendingFpu030(fpu);
+        u64 refreshDue = m.refreshDue_, ramFreeAt = m.ramFreeAt_;
+        if (version >= 2) {
+            io.u64v(refreshDue); io.u64v(ramFreeAt);
+        } else {
+            refreshDue = m.totalCycles_;
+            ramFreeAt = 0;
+        }
+        if (io.applying()) { m.refreshDue_ = refreshDue; m.ramFreeAt_ = ramFreeAt; }
 
         IifxStateCodec::visitCpu(io, m.cpu_);
         IifxStateCodec::visitVia(io, *m.via1_);

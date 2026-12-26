@@ -407,6 +407,63 @@ int fpMoveOutCycles68882(int fmt, bool mpuDataRegister) {
 
 } // namespace
 
+// The head and tail of an arithmetic operation in the 68882 (table 8-3): its
+// operand is taken and converted under the end of the one before, and the
+// processor is let go for the calculation. The tables' totals hold a fetch of
+// three clocks, which is counted apart. `address` is the operand's address
+// time, `format` its format, -1 a register.
+int CpuOps040::fpArithmeticTime030(M68040& c, int opmode, int format, int source, int target,
+                                   bool dataRegister, int address, int clocks) {
+    if (!c.overlapTiming030_) return clocks + address;
+    const bool move = opmode == 0x00 || opmode == 0x40 || opmode == 0x44;
+    int head = 21, before = 40;                  // an integer
+    if (format < 0) { head = 17; before = 21; }
+    else if (format == 1) { head = 30; before = 31; }
+    else if (format == 5) { head = 36; before = 37; }
+    else if (format == 2) { head = 42; before = 43; }
+    else if (format == 3) { head = 13; before = 82; }
+    int tail = clocks + (dataRegister ? 5 : 0) - before;
+    const int uses = (1 << target) | (format < 0 ? 1 << source : 0);
+    if (move && (format < 0 || format == 1 || format == 2 || format == 5)) {
+        const bool conflict = c.fpuBusy030_ > 0 && (c.fpuResult030_ & uses) != 0;
+        if (conflict) {
+            head = format < 0 ? 10 : head - 2;
+            tail = format < 0 ? 0 : 6;
+        } else {
+            c.fpuBeside030_ = true;
+            tail = 0;
+        }
+    }
+    c.fpuHead030_ = head - (dataRegister ? 5 : 0) + address;
+    c.fpuTail030_ = std::max(tail, 0);
+    c.fpuTarget030_ = 1 << target;
+    return clocks + address - 3;
+}
+
+// A register stored: beside the last operation unless it is that one's
+// result, but for the integer and packed formats, which wait.
+int CpuOps040::fpStoreTime030(M68040& c, int format, int source, int address, int clocks) {
+    if (!c.overlapTiming030_) return clocks + address;
+    const bool real = format == 1 || format == 2 || format == 5;
+    c.fpuBeside030_ = real &&
+        !(c.fpuBusy030_ > 0 && (c.fpuResult030_ & (1 << source)) != 0);
+    return clocks + address - 3;
+}
+
+// Control registers, FMOVEM, conditions and state frames (tables 8-6 to 8-8):
+// the first clocks run beside the coprocessor's last work.
+int CpuOps040::fpProtocolTime030(M68040& c, int head, int clocks) {
+    c.fpuHead030_ = head;
+    return clocks;
+}
+
+// Table 8-1, instruction words in the cache.
+int CpuOps040::fpAddressTime030(M68040& c, int idx) {
+    static constexpr int t[12] = {0, 0, 2, 6, 6, 2, 4, 2, 4, 2, 4, 0};
+    if (!c.overlapTiming030_) return eaCalcTime030(c, idx);
+    return c.lastEaFull030_ ? 6 + (c.lastEaIndirect030_ ? 1 : 0) : t[idx];
+}
+
 // General FPU instruction: F200-F23F with the coprocessor extension word.
 int CpuOps040::opFpuGen(M68040& c, u16 op) {
     const u16 ext = c.fetch16();
@@ -430,7 +487,9 @@ int CpuOps040::opFpuGen(M68040& c, u16 op) {
             c.fp[dst] = fpuConstant(opmode);
             setFpccFrom(c, c.fp[dst]);
             accrueFp(c);
-            return c.is68030() ? 32 : 4;
+            if (!c.is68030()) return 4;
+            c.fpuTarget030_ = 1 << dst;
+            return fpProtocolTime030(c, 10, c.overlapTiming030_ ? 29 : 32);
         } else {
             // Fetch by format from the EA.
             const int fmt = srcSpec;
@@ -613,12 +672,14 @@ int CpuOps040::opFpuGen(M68040& c, u16 op) {
         }
         accrueFp(c);
         if (c.is68030()) {
-            int clocks = cls == 0
+            const int clocks = cls == 0
                 ? fpRegisterCycles68882(opmode)
                 : fpSourceCycles68882(opmode, srcSpec, mode == 0);
+            int address = 0;
             if (cls == 2 && mode != 0 && !(mode == 7 && reg == 4))
-                clocks += eaCalcTime030(c, eaIndex(mode, reg));
-            return clocks;
+                address = fpAddressTime030(c, eaIndex(mode, reg));
+            return fpArithmeticTime030(c, opmode, cls == 0 ? -1 : srcSpec, srcSpec, dst,
+                                       cls == 2 && mode == 0, address, clocks);
         }
         return 6;
     }
@@ -638,7 +699,7 @@ int CpuOps040::opFpuGen(M68040& c, u16 op) {
                 writeSized(c.d[reg], static_cast<u32>(toIntegerFormat(c, v, 16)) & 0xFFFF, 1);
             else writeSized(c.d[reg], static_cast<u32>(toIntegerFormat(c, v, 8)) & 0xFF, 0);
             accrueFp(c);
-            return c.is68030() ? fpMoveOutCycles68882(fmt, true) : 4;
+            return c.is68030() ? fpStoreTime030(c, fmt, src, 0, fpMoveOutCycles68882(fmt, true)) : 4;
         }
         const u32 addr = fpuOperandEA(c, mode, reg, fmt);
         switch (fmt) {
@@ -672,8 +733,8 @@ int CpuOps040::opFpuGen(M68040& c, u16 op) {
         }
         accrueFp(c);
         if (c.is68030())
-            return fpMoveOutCycles68882(fmt, false) +
-                   eaCalcTime030(c, eaIndex(mode, reg));
+            return fpStoreTime030(c, fmt, src, fpAddressTime030(c, eaIndex(mode, reg)),
+                                  fpMoveOutCycles68882(fmt, false));
         return 4;
     }
 
@@ -690,7 +751,7 @@ int CpuOps040::opFpuGen(M68040& c, u16 op) {
             if (toCtrl) *regp = (mode == 0) ? c.d[reg] : c.a[reg];
             else if (mode == 0) c.d[reg] = *regp;
             else c.a[reg] = *regp;
-            if (c.is68030()) return toCtrl ? 30 : 33;
+            if (c.is68030()) return fpProtocolTime030(c, 6, toCtrl ? 30 : 33);
             return 4;
         }
         // The whole list moves as one block, so predecrement must step back over
@@ -719,7 +780,7 @@ int CpuOps040::opFpuGen(M68040& c, u16 op) {
         }
         if (c.is68030()) {
             const int base = toCtrl ? (29 + 6 * n) : (29 + 6 * n);
-            return base + eaCalcTime030(c, eaIndex(mode, reg));
+            return fpProtocolTime030(c, 6, base + fpAddressTime030(c, eaIndex(mode, reg)));
         }
         return 4 + n;
     }
@@ -760,7 +821,7 @@ int CpuOps040::opFpuGen(M68040& c, u16 op) {
                 c.wr32(addr + 8, static_cast<u32>(mant));
             }
             c.a[reg] = addr;
-            if (c.is68030()) return 39 + 25 * n + eaCalcTime030(c, 4);
+            if (c.is68030()) return fpProtocolTime030(c, 6, 39 + 25 * n + fpAddressTime030(c, 4));
             return 3 + 2 * n;
         }
 
@@ -785,7 +846,7 @@ int CpuOps040::opFpuGen(M68040& c, u16 op) {
         if (mode == 3) c.a[reg] = addr;
         if (c.is68030()) {
             const int baseCycles = toRegs ? (37 + 31 * n) : (39 + 25 * n);
-            return baseCycles + eaCalcTime030(c, eaIndex(mode, reg));
+            return fpProtocolTime030(c, 6, baseCycles + fpAddressTime030(c, eaIndex(mode, reg)));
         }
         return 3 + 2 * n;
     }
@@ -803,6 +864,7 @@ int CpuOps040::opFBcc(M68040& c, u16 op) {
     const s32 disp = isLong ? static_cast<s32>(c.fetch32())
                             : static_cast<s32>(static_cast<s16>(c.fetch16()));
     c.fpuUsed_ = true;
+    c.fpuHead030_ = 6;
     if (fpTestCond(c, cond)) {
         jumpTo(c, base + static_cast<u32>(disp));
         return c.is68030() ? 20 : 4;
@@ -815,6 +877,7 @@ int CpuOps040::opFScc(M68040& c, u16 op) {
     const u16 ext = c.fetch16();
     const int cond = ext & 0x3F;
     c.fpuUsed_ = true;
+    c.fpuHead030_ = 6;
 
     if (mode == 1) {   // FDBcc Dn,disp
         const u32 base = c.pc;
@@ -850,7 +913,7 @@ int CpuOps040::opFScc(M68040& c, u16 op) {
     if (c.is68030()) {
         int baseCycles = (mode == 3 || mode == 4) ? 22 : 20;
         if (!fpTestCond(c, cond) && (mode == 3 || mode == 4)) --baseCycles;
-        return baseCycles + eaCalcTime030(c, eaIndex(mode, reg));
+        return fpProtocolTime030(c, 6, baseCycles + fpAddressTime030(c, eaIndex(mode, reg)));
     }
     return 3 + eaTime(eaIndex(mode, reg));
 }
@@ -885,7 +948,7 @@ int CpuOps040::opFSave(M68040& c, u16 op) {
     c.wr32(at, head);
     for (u32 offset = 4; offset < 4 + body; offset += 4) c.wr32(at + offset, 0);
     if (c.is68030())
-        return (idle ? 100 : 16) + eaCalcTime030(c, eaIndex(mode, reg));
+        return fpProtocolTime030(c, 1, (idle ? 100 : 16) + fpAddressTime030(c, eaIndex(mode, reg)));
     return 4;
 }
 
@@ -907,8 +970,8 @@ int CpuOps040::opFRestore(M68040& c, u16 op) {
     }
     if (mode == 3) c.a[reg] += size;
     if (c.is68030())
-        return ((frame >> 24) == 0 ? 21 : 105) +
-               eaCalcTime030(c, eaIndex(mode, reg));
+        return fpProtocolTime030(c, 4, ((frame >> 24) == 0 ? 21 : 105) +
+                                           fpAddressTime030(c, eaIndex(mode, reg)));
     return 4;
 }
 

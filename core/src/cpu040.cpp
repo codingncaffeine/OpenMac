@@ -52,6 +52,7 @@ void M68040::reset() {
     if (is68030()) {
         clearCaches030();
         cacheStats030_ = CacheStats030{};
+        flushFetch030();
     }
     prevTail030_ = 0;
     tlbFlush();
@@ -306,9 +307,23 @@ u32 M68040::tableWalk030(u32 laddr, bool write, u32 fc,
         u32 lo;
         int bytes;
     };
+    // The search's time (11.7): overhead at both ends, then each descriptor
+    // by its size and each status bit it had to set.
+    const int penaltyBefore = bus_.pendingCyclePenalty();
+    const int startup = (tc & 0x01000000u) != 0 ? 21 : 23;
+    int clocks = startup;
+    int cycle = 2;
+    const auto finish = [&](bool longPage, bool early) {
+        if (!overlapTiming030_) return;
+        searchPenalty030_ += bus_.pendingCyclePenalty() - penaltyBefore;
+        searchClocks030_ += clocks - (longPage ? 2 : 0) + (early ? 3 : 0);
+    };
     auto fetchDesc = [&](u32 at, int bytes) -> Desc {
+        const int before = bus_.pendingCyclePenalty();
         Desc d{at, bus_.read32(at), 0, bytes};
+        cycle = 2 + bus_.pendingCyclePenalty() - before;
         if (bytes == 8) d.lo = bus_.read32(at + 4);
+        clocks += bytes == 8 ? 6 + cycle + std::max(cycle - 4, 0) : 3 + cycle;
         return d;
     };
     auto updateStatus = [&](Desc& d, bool page) {
@@ -317,6 +332,7 @@ u32 M68040::tableWalk030(u32 laddr, bool write, u32 fc,
         if (n != d.hi) {
             bus_.write32(d.at, n);
             d.hi = n;
+            clocks += (page ? 2 : 4) + std::max(cycle - 3, 0);
         }
     };
 
@@ -351,6 +367,7 @@ u32 M68040::tableWalk030(u32 laddr, bool write, u32 fc,
 
             if (dt == 1) {                  // page / early termination
                 updateStatus(desc, true);
+                finish(desc.bytes == 8, nextWidth < usedWidths);
                 const u32 pageWord = desc.bytes == 8 ? desc.lo : desc.hi;
                 const int passthrough = bitPos > pageShift ? bitPos : pageShift;
                 const u32 passMask = (1u << passthrough) - 1u;
@@ -379,6 +396,7 @@ u32 M68040::tableWalk030(u32 laddr, bool write, u32 fc,
                 if ((supervisorOnly && !(fc & 4)) || (write && wp))
                     throw AccessFault{laddr, !write, 1, (fc & 3) == 2, false};
                 updateStatus(p, true);
+                finish(p.bytes == 8, false);
                 const u32 pageWord = p.bytes == 8 ? p.lo : p.hi;
                 const u32 mask = (1u << pageShift) - 1u;
                 const u32 pa = (pageWord & ~mask) | (laddr & mask);
@@ -489,6 +507,7 @@ void M68040::writeCacr030(u32 value) {
         CacheLine030& line = instructionCache030_[(caar >> 4) & 15u];
         line.valid &= static_cast<u8>(~(1u << ((caar >> 2) & 3u)));
     }
+    fetched030_[0].valid = fetched030_[1].valid = false;
     cacr = value & 0x00003313u;
 }
 
@@ -700,11 +719,12 @@ u32 M68040::invalidateInstructionCache030(u32 logical, u32 bytes) {
 u32 M68040::dataRead030(u32 addr, int size) {
     const u32 fc = (sr_ & kS040) ? 5u : 1u;
     if (!overlapTiming030_) return readCached030(addr, size, fc, false);
-    const int before = bus_.pendingCyclePenalty();
+    const int before = bus_.pendingCyclePenalty() - searchPenalty030_;
     const u64 hits = cacheStats030_.dataHits;
     const u32 v = readCached030(addr, size, fc, false);
-    readPenalty030_ = bus_.pendingCyclePenalty() - before;
+    readPenalty030_ = bus_.pendingCyclePenalty() - searchPenalty030_ - before;
     readHit030_ = cacheStats030_.dataHits != hits;
+    noteAccess030();
     lastAccessWrite030_ = false;
     return v;
 }
@@ -715,10 +735,11 @@ void M68040::dataWrite030(u32 addr, u32 value, int size) {
         writeCached030(addr, value, size, fc);
         return;
     }
-    const int before = bus_.pendingCyclePenalty();
+    const int before = bus_.pendingCyclePenalty() - searchPenalty030_;
     writeCached030(addr, value, size, fc);
-    writePenalty030_ = bus_.pendingCyclePenalty() - before;
+    writePenalty030_ = bus_.pendingCyclePenalty() - searchPenalty030_ - before;
     lastAccessWrite030_ = true;
+    noteAccess030();
 }
 
 u8 M68040::rd8(u32 addr) {
@@ -825,7 +846,8 @@ u16 M68040::fetch16() {
     if (is68030()) {
         const u32 at = pc;
         const u32 fc = (sr_ & kS040) ? 6u : 2u;
-        const u16 v = static_cast<u16>(readCached030(at, 1, fc, true));
+        const u16 v = overlapTiming030_ ? fetchWord030(at, fc)
+                                        : static_cast<u16>(readCached030(at, 1, fc, true));
         pc += 2;
         return v;
     }
@@ -838,6 +860,53 @@ u16 M68040::fetch16() {
     }
     pc += 2;
     return v;
+}
+
+// One instruction word with overlap timing on. The processor fetches whole
+// long words and keeps two words ahead of the one it takes, with the
+// instruction cache on or off (MC68030UM 11.2.2; figures 11-4 and 11-5).
+// What it has fetched past a jump is lost, and so is the bus time.
+u16 M68040::fetchWord030(u32 at, u32 fc) {
+    const u32 where = at & ~3u;
+    FetchedLong030& now = fetched030_[0];
+    FetchedLong030& ahead = fetched030_[1];
+    if (!now.holds(where, fc)) {
+        if (ahead.holds(where, fc)) {
+            now = ahead;
+            ahead.valid = false;
+        } else {
+            now.valid = false;
+            fetchWait030_ += fetchLong030(now, where, fc);
+        }
+    }
+    int cost = 0;
+    if (!ahead.holds(where + 4, fc)) {
+        ahead.valid = false;
+        try {
+            cost = fetchLong030(ahead, where + 4, fc);
+        } catch (const AccessFault&) {
+            // A fault ahead of need counts only if the word is ever used.
+        }
+    }
+    if (fetchCount030_ < kFetchWords030) fetchCost030_[fetchCount030_] = cost;
+    ++fetchCount030_;
+    fetchNext030_ = at + 2;
+    return static_cast<u16>((at & 2u) ? now.data : now.data >> 16);
+}
+
+// Brings in one long word of instructions; the clocks its bus cycle took, 0
+// when the instruction cache had it.
+int M68040::fetchLong030(FetchedLong030& into, u32 where, u32 fc) {
+    const int before = bus_.pendingCyclePenalty() - searchPenalty030_;
+    fetchedFromBus030_ = false;
+    into.data = readCached030(where, 2, fc, true);
+    into.at = where;
+    into.fc = fc;
+    into.valid = true;
+    if (!fetchedFromBus030_) return 0;
+    const int penalty = bus_.pendingCyclePenalty() - searchPenalty030_ - before;
+    fetchPenalty030_ += penalty;
+    return penalty + 2;
 }
 
 u32 M68040::fetch32() {
@@ -884,6 +953,7 @@ int M68040::exceptionFrame2(int vector, u32 addr, int cycles) {
 int M68040::doInterrupt(int level) {
     stopped = false;
     prevTail030_ = 0;
+    flushFetch030();
     if (onInterrupt)
         onInterrupt(level, static_cast<u32>(kVec040Autovector + level), pc);
     const u16 oldSR = sr_;
@@ -1017,45 +1087,196 @@ int CpuOps040::enterAccessError(M68040& c, const M68040::AccessFault& f) {
 int M68040::fetchStage030(int head, int tail) {
     int saved = 0;
     if (readHit030_) {
+        // An operand from the cache needs no bus: all of the stage can run
+        // under a store still going, not its address work alone.
         if (tail >= 1) {
             saved = 1;
             tail = tail == 1 ? 0 : 1;
+            ++head;
         }
     } else {
         tail += readPenalty030_;
     }
-    ea030_ = {true, false, head, tail};
+    ea030_ = {};
+    ea030_.present = true;
+    ea030_.head = head;
+    ea030_.tail = tail;
     return saved;
 }
 
-// MC68030UM 11.3.4, equation 11-2, for the instruction just carried out:
-// its time less what its effective-address stage and its operation share,
-// less what its head shares with the tail the last instruction left.
+int M68040::operandStage030(int head, int tail, int cycles) {
+    const int time = cycles - fetchStage030(head, tail);
+    stage030(false, ea030_.head, ea030_.tail, time, cycles, true);
+    return time;
+}
+
+// Counts an operand's bus cycle, and keeps what the first few cost, so that
+// an address stage noted after the whole instruction is given only its own.
+void M68040::noteAccess030() {
+    if (dataAccesses030_ < 3)
+        accessPenalty030_[dataAccesses030_] =
+            bus_.pendingCyclePenalty() - searchPenalty030_ - fetchPenalty030_;
+    ++dataAccesses030_;
+}
+
+void M68040::flushFetch030() {
+    flushed030_ = true;
+    fetched030_[0].valid = fetched030_[1].valid = false;
+}
+
+// Notes an effective-address stage: what the tables say of it and what its
+// bus cycles and instruction words turned out to be.
+void M68040::stage030(bool plusOpHead, int head, int tail, int cycles, int base,
+                      bool operand) {
+    ea030_.present = true;
+    ea030_.plusOpHead = plusOpHead;
+    ea030_.head = head;
+    ea030_.tail = tail;
+    ea030_.cycles = cycles + eaExtra_;
+    ea030_.base = base + eaExtra_;
+    ea030_.accesses = std::min((operand ? 1 : 0) + (lastEaIndirect030_ ? 1 : 0),
+                               std::min(dataAccesses030_, 3));
+    ea030_.penalty = ea030_.accesses > 0 ? accessPenalty030_[ea030_.accesses - 1] : 0;
+    ea030_.words = std::max(fetchCount030_ - 1, 0);
+    ea030_.operand = operand;
+    ea030_.hit = operand && readHit030_;
+    ea030_.full = lastEaFull030_ || lastEaIndirect030_;
+}
+
+// The time of the instruction just carried out, from the end of the one
+// before it to its own end (MC68030UM 11.3.4, equation 11-2, with 11.4, 11.5
+// and the instruction fetches of 11.3.3). Clock 0 is the last instruction's
+// end; its tail reaches back from there and a fetch it began may run on.
 int M68040::settleTiming030(int cycles) {
-    int head = opHead030_;
-    int inner = 0;
-    if (ea030_.present) {
-        if (ea030_.plusOpHead) {
-            head += ea030_.head;
-        } else {
-            head = ea030_.head;
-            inner = std::min(opHead030_, ea030_.tail);
-        }
+    constexpr int kNever = -100000;
+    const int all = bus_.pendingCyclePenalty() - searchClocks030_;
+    const int dataPenalty = bus_.pendingCyclePenalty() - searchPenalty030_ - fetchPenalty030_;
+    const int words = std::min(fetchCount030_, kFetchWords030);
+    int tailBefore = prevTail030_;
+    int fetchEnd = prevFetch030_ > 0 ? prevFetch030_ : kNever;
+    int busFree = std::max(fetchEnd, 0);          // the bus controller's next opening
+    int start = 0;
+    if (fetchWait030_ != 0) {                     // a jump waits for its target
+        start = busFree + fetchWait030_;
+        busFree = fetchEnd = start;
+        tailBefore = 0;
     }
+    if (exception030_) {
+        // Exception processing overlaps nothing.
+        const int end = std::max(start, busFree) + cycles + dataPenalty;
+        prevTail030_ = 0;
+        prevFetch030_ = 0;
+        fpuBusy030_ = std::max(fpuBusy030_ - end, 0);
+        return end - all;
+    }
+    if ((ir_ & 0xFE00) == 0xF200) {
+        // The coprocessor's tables (MC68882UM 8.5) count memory cycles of
+        // three clocks and an instruction's words as already there. A first
+        // word that asks for the next long word holds the command back until
+        // it has come. The coprocessor lets the processor go on while it
+        // works out a result, and can take the next operand meanwhile.
+        const int begin = std::max(start, busFree) + fetchCost030_[0];
+        // A processor that finds the coprocessor busy asks again every ten
+        // clocks (MC68882UM 8.4).
+        const int left = fpuBeside030_ ? 0 : std::max(fpuBusy030_ - begin - fpuHead030_, 0);
+        const int wait = (left + 9) / 10 * 10;
+        const int end = begin + wait + cycles - fpuTail030_ + dataPenalty - dataAccesses030_;
+        if (fpuBeside030_) {
+            fpuBusy030_ = std::max(fpuBusy030_ - end, 0);
+            fpuResult030_ |= fpuTarget030_;
+        } else {
+            fpuBusy030_ = fpuTail030_;
+            fpuResult030_ = fpuTarget030_;
+        }
+        prevTail030_ = 0;
+        prevFetch030_ = 0;
+        return end - all;
+    }
+    const bool coprocessor = (ir_ >> 12) == 0xF;  // in none of the tables
+    const int opHead = coprocessor ? 0 : opHead030_;
+    // A store cannot follow another data cycle at once with the data cache
+    // on: the cache takes a clock for its own update between them.
+    const int storeGap = (cacr & 0x00000100u) != 0 ? 1 : 0;
+    int dataEnd = tailBefore > 0 ? 0 : kNever;    // end of the last data cycle
+
+    // Instruction words `from` to `to`, asked for two clocks apart from `at`
+    // on. The address work goes on beside them; what waits is the next
+    // fetch and the next operand.
+    const auto fetchBeside = [&](int from, int to, int at) {
+        for (int i = from; i < to; ++i) {
+            at += 2;
+            if (fetchCost030_[i] == 0) continue;
+            busFree = fetchEnd = std::max(at - 2, busFree) + fetchCost030_[i];
+            at = std::max(at, fetchEnd);
+        }
+    };
+
+    int stage = 0;                                // words the first stage took
+    int op;                                       // the operation's start
+    int operation = cycles;
+    int operationPenalty = dataPenalty;
+    if (ea030_.present && !coprocessor) {
+        stage = std::min(ea030_.words, std::max(words - 1, 0));
+        operation = cycles - ea030_.cycles;
+        operationPenalty = dataPenalty - ea030_.penalty;
+        const int head = ea030_.head + (ea030_.plusOpHead ? opHead : 0);
+        int at = std::max(start, start - std::min(head, tailBefore));
+        if (start == 0) at = -std::min(head, tailBefore);
+        if (stage > 0) at = std::max(at, fetchEnd);
+        // The operand's read is the stage's last two clocks; the words there
+        // is no room for before it are fetched after it.
+        const int room = !ea030_.operand ? stage
+            : ea030_.full ? (ea030_.accesses > 1 ? 2 : std::max(stage - 1, 1))
+            : std::max((ea030_.base - 2) / 2, 0);
+        const int before = std::min(stage, room);
+        fetchBeside(0, before, at);
+        const bool onBus = ea030_.operand && !ea030_.hit;
+        if (onBus) at = std::max(at, busFree - (ea030_.base - 2));
+        int end = at + ea030_.cycles + ea030_.penalty;
+        if (ea030_.hit && stage > 0) end = std::max(end, fetchEnd + 1);
+        int tail = ea030_.tail;
+        if (onBus) busFree = dataEnd = end;
+        for (int i = before; i < stage; ++i) {
+            if (fetchCost030_[i] == 0) continue;
+            end = std::max(end, busFree) + fetchCost030_[i];
+            busFree = fetchEnd = end;
+            tail = 0;
+        }
+        op = end - (ea030_.plusOpHead ? 0 : std::min(opHead, tail));
+    } else {
+        op = start == 0 ? -std::min(opHead, tailBefore) : start;
+    }
+
+    const int last = words - 1;                   // the operation's own fetch
+    const int beside = stage < last ? 2 * (last - stage) : 0;
+    if (beside != 0) {
+        op = std::max(op, fetchEnd);
+        fetchBeside(stage, last, op);
+    }
+    const int lastCost = last >= 0 ? fetchCost030_[last] : 0;
+    if (!fetchLast030_) {
+        op = std::max(op, fetchEnd - beside);
+        if (lastCost != 0) busFree = fetchEnd = std::max(op + beside, busFree) + lastCost;
+    }
+    const int accesses = dataAccesses030_ - ea030_.accesses;
+    if (accesses > 0 && !coprocessor) {
+        // Its operands' cycles come at its end; what it does without the bus
+        // can go on under a fetch.
+        const int free = accesses == 1 && lastAccessWrite030_
+            ? std::max(busFree, dataEnd + storeGap) : busFree;
+        op = std::max(op, free - std::max(operation - 2 * accesses - storeGaps030_, 0));
+    }
+    const int end = op + operation + operationPenalty;
+    if (fetchLast030_ && lastCost != 0)
+        fetchEnd = std::max(std::max(busFree, fetchEnd), end) + lastCost;
+
     // A write cycle longer than two clocks is still going when the
     // microcode has finished (11.5, rule 3a).
-    int tail = opTail030_ + (lastAccessWrite030_ ? writePenalty030_ : 0);
-    // Head and tail are the cache case's (11.3.3): an instruction whose own
-    // words came over the bus overlaps nothing, nor does exception
-    // processing. The coprocessor's instructions are in none of the tables.
-    if (fetchedFromBus030_ || exception030_ || (ir_ >> 12) == 0xF) {
-        head = 0;
-        tail = 0;
-    }
-    if (exception030_ || (ir_ >> 12) == 0xF) inner = 0;
-    const int overlap = inner + std::min(head, prevTail030_);
-    prevTail030_ = tail;
-    return cycles > overlap ? cycles - overlap : 0;
+    prevTail030_ = coprocessor ? 0
+        : opTail030_ + (lastAccessWrite030_ ? writePenalty030_ : 0);
+    prevFetch030_ = std::max(fetchEnd - end, 0);
+    fpuBusy030_ = std::max(fpuBusy030_ - end, 0);
+    return end - all;
 }
 
 int M68040::step() {
@@ -1063,12 +1284,17 @@ int M68040::step() {
     // returned instruction time includes only penalties incurred by its own
     // fetch, operands, and exception processing.
     (void)bus_.takeCyclePenalty();
+    searchClocks030_ = 0;
+    searchPenalty030_ = 0;
     if (halted) return 4;
 
     const int mask = (sr_ >> 8) & 7;
     if (irqLevel_ > 0 && (irqLevel_ == 7 || irqLevel_ > mask)) {
-        const int cycles = doInterrupt(irqLevel_);
-        return cycles + bus_.takeCyclePenalty();
+        const int cycles = doInterrupt(irqLevel_) + std::max(prevFetch030_, 0);
+        prevFetch030_ = 0;
+        const int clocks = cycles + searchClocks030_ - searchPenalty030_ + bus_.takeCyclePenalty();
+        fpuBusy030_ = std::max(fpuBusy030_ - clocks, 0);
+        return clocks;
     }
     if (stopped) return 4;
 
@@ -1085,6 +1311,10 @@ int M68040::step() {
     if (overlapTiming030_) {
         opHead030_ = 0;
         opTail030_ = 0;
+        fpuHead030_ = 0;
+        fpuTail030_ = 0;
+        fpuBeside030_ = false;
+        fpuTarget030_ = 0;
         ea030_ = Stage030{};
         readPenalty030_ = 0;
         writePenalty030_ = 0;
@@ -1092,12 +1322,25 @@ int M68040::step() {
         lastAccessWrite030_ = false;
         fetchedFromBus030_ = false;
         exception030_ = false;
+        for (int& cost : fetchCost030_) cost = 0;
+        fetchCount030_ = 0;
+        fetchPenalty030_ = 0;
+        fetchWait030_ = 0;
+        refetch030_ = false;
+        storeGaps030_ = 0;
+        lastEaIndirect030_ = false;
+        dataAccesses030_ = 0;
+        fetchLast030_ = false;
     }
     try {
         const u16 op = fetch16();
         ir_ = op;
         int cycles = CpuOps040::table(model_)[op](*this, op) + eaExtra_;
-        if (overlapTiming030_) cycles = settleTiming030(cycles);
+        if (overlapTiming030_) {
+            cycles = settleTiming030(cycles);
+            flushed030_ = refetch030_ || pc != fetchNext030_;
+            if (flushed030_) flushFetch030();
+        }
         if (traced && !stopped && !halted) {
             cycles += exceptionFrame2(kVec040Trace, instrStart_,
                                       is68030() ? 22 : 25);
@@ -1117,7 +1360,9 @@ int M68040::step() {
         }
         pc = instrStart_;
         const int cycles = CpuOps040::enterAccessError(*this, f);
-        return cycles + bus_.takeCyclePenalty();
+        flushFetch030();
+        prevFetch030_ = 0;
+        return cycles + searchClocks030_ - searchPenalty030_ + bus_.takeCyclePenalty();
     }
 }
 
@@ -1159,14 +1404,14 @@ int CpuOps040::eaFetchTime030(M68040& c, int idx, int size) {
     const int cc = idx == 11 ? (size == 2 ? 4 : 2) : t[idx];
     if (!c.overlapTiming030_ || idx < 2) return cc;
     if (idx == 11) {
-        c.ea030_ = {true, false, cc, 0};
+        c.stage030(false, cc, 0, cc, cc, false);
         return cc;
     }
     static constexpr int head[12] = {0, 0, 1, 0, 2, 2, 4, 2, 1, 2, 4, 0};
     static constexpr int tail[12] = {0, 0, 1, 1, 2, 2, 2, 2, 0, 2, 2, 0};
     // The full-format rows have heads of 2 and 4 and no tail: the lesser.
-    return cc - c.fetchStage030(c.lastEaFull030_ ? 2 : head[idx],
-                                c.lastEaFull030_ ? 0 : tail[idx]);
+    return c.operandStage030(c.lastEaFull030_ ? 2 : head[idx],
+                             c.lastEaFull030_ ? 0 : tail[idx], cc);
 }
 
 // MC68030UM 11.6.2.  This stage fetches an immediate source (byte/word = one
@@ -1179,20 +1424,22 @@ int CpuOps040::eaFetchImmediateTime030(M68040& c, int idx, int size) {
     static constexpr int lng[12] = {
         4, 4, 4, 7, 4, 6, 8, 8, 8, 6, 8, 6
     };
+    // The indexed rows are eight and ten clocks, brief format and full.
+    const int indexed = c.overlapTiming030_ && (idx == 6 || idx == 10) ? 2 : 0;
     const int cc = (size == 2 ? lng[idx] : word[idx]) +
-                   (c.lastEaFull030_ ? 2 : 0);
+                   (c.lastEaFull030_ || indexed ? 2 : 0);
     if (!c.overlapTiming030_) return cc;
     if (idx < 2 || idx == 11) {           // "n + op head": the whole stage is head
-        c.ea030_ = {true, true, cc, 0};
+        c.stage030(true, cc, 0, cc, cc, false);
         return cc;
     }
     static constexpr int headW[12] = {0, 0, 1, 2, 2, 2, 6, 4, 3, 2, 6, 0};
     static constexpr int headL[12] = {0, 0, 1, 4, 2, 4, 8, 6, 5, 4, 8, 0};
     static constexpr int tailW[12] = {0, 0, 1, 1, 2, 0, 2, 2, 0, 0, 2, 0};
     static constexpr int tailL[12] = {0, 0, 0, 1, 0, 0, 2, 2, 0, 0, 2, 0};
-    if (c.lastEaFull030_) return cc - c.fetchStage030(2, 0);
-    return cc - c.fetchStage030(size == 2 ? headL[idx] : headW[idx],
-                                size == 2 ? tailL[idx] : tailW[idx]);
+    if (c.lastEaFull030_) return c.operandStage030(2, 0, cc);
+    return c.operandStage030(size == 2 ? headL[idx] : headW[idx],
+                             size == 2 ? tailL[idx] : tailW[idx], cc);
 }
 
 // MC68030UM 11.6.3.  This is address calculation only: no final operand read.
@@ -1204,9 +1451,9 @@ int CpuOps040::eaCalcTime030(M68040& c, int idx) {
     if (c.overlapTiming030_ && idx >= 2) {
         // "n + op head" with n the stage's whole time, but for (An)+ (no
         // head) and the full formats (2 at least).
-        if (c.lastEaFull030_) c.ea030_ = {true, false, 2, 0};
-        else if (idx == 3) c.ea030_ = {true, false, 0, 0};
-        else c.ea030_ = {true, true, cc, 0};
+        if (c.lastEaFull030_) c.stage030(false, 2, 0, cc, cc, false);
+        else if (idx == 3) c.stage030(false, 0, 0, cc, cc, false);
+        else c.stage030(true, cc, 0, cc, cc, false);
     }
     return cc;
 }
@@ -1222,9 +1469,9 @@ int CpuOps040::eaCalcImmediateTime030(M68040& c, int idx, int operandWords) {
     const int cc = oneWord[idx] + (operandWords > 1 ? (operandWords - 1) * 2 : 0) +
                    (c.lastEaFull030_ ? 2 : 0);
     if (c.overlapTiming030_) {
-        if (c.lastEaFull030_) c.ea030_ = {true, false, 4, 0};
-        else if (idx == 3) c.ea030_ = {true, false, operandWords * 2, 0};
-        else c.ea030_ = {true, true, cc, 0};
+        if (c.lastEaFull030_) c.stage030(false, 4, 0, cc, cc, false);
+        else if (idx == 3) c.stage030(false, operandWords * 2, 0, cc, cc, false);
+        else c.stage030(true, cc, 0, cc, cc, false);
     }
     return cc;
 }
@@ -1235,8 +1482,8 @@ int CpuOps040::eaJumpTime030(M68040& c, int idx) {
         0, 0, 2, 0, 0, 4, 6, 2, 2, 4, 6, 0
     };
     if (c.overlapTiming030_) {
-        if (c.lastEaFull030_) c.ea030_ = {true, false, 2, 0};
-        else c.ea030_ = {true, true, t[idx], 0};
+        if (c.lastEaFull030_) c.stage030(false, 2, 0, t[idx], t[idx], false);
+        else c.stage030(true, t[idx], 0, t[idx], t[idx], false);
     }
     return t[idx];
 }

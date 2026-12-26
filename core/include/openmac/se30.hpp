@@ -240,6 +240,7 @@ private:
     int viaCycleClocks() const;
     int serialCycleClocks();
     void chargeAccess(u32 addr);
+    void chargeRam();
     bool deviceRead8(u32 addr, u8& out);
     bool deviceWrite8(u32 addr, u8 value);
 
@@ -281,7 +282,8 @@ private:
     std::array<u32, 8> unansweredAtFrame_{};
     int busWaitClocks_ = 0;    // clocks of bus cycles beyond what the processor counts, not yet taken
     u64 serialFreeAt_ = 0;     // when the serial chip may be accessed again
-    u64 fetchesCounted_ = 0;   // instruction fetches from memory already charged
+    u64 refreshDue_ = 0;       // when the RAM's next refresh cycle is wanted
+    u64 ramFreeAt_ = 0;        // when the RAM's last cycle ends
     u64 scsiPlainCycles_ = 0, scsiHandshakeCycles_ = 0;
     u32 scsiHandshakeTimeouts_ = 0;
     u32 systemHeapSeen_ = 0;   // the System heap's address as low memory last gave it

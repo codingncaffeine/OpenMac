@@ -113,6 +113,11 @@ struct CpuOps040 {
     // the times), kept for the processor's overlap timing; `cc` is handed
     // back as it came. An operation that names none overlaps nothing.
     static int movemTime030(M68040& c, bool toRegisters, int n, int cc);
+    static int fpArithmeticTime030(M68040& c, int opmode, int format, int source, int target,
+                                   bool dataRegister, int address, int clocks);
+    static int fpStoreTime030(M68040& c, int format, int source, int address, int clocks);
+    static int fpProtocolTime030(M68040& c, int head, int clocks);
+    static int fpAddressTime030(M68040& c, int idx);
     static int timed030(M68040& c, int head, int tail, int cc) {
         c.opHead030_ = head;
         c.opTail030_ = tail;

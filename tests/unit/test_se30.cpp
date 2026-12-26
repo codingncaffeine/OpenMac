@@ -157,6 +157,20 @@ TEST_CASE("SE/30 bus timing: what each cycle costs beyond the two clocks the pro
     CHECK(cost() == 689);
 }
 
+TEST_CASE("SE/30 bus timing: the RAM's refresh takes one access cycle every 15.6 microseconds") {
+    Se30Machine m(quietRom(), banks(1, 0));
+    overlayOff(m);
+    setSizeBits(m, 0);
+    (void)m.takeCyclePenalty();
+    // 610 reads back to back are 2,440 clocks. A refresh is wanted every 244,
+    // and each of the ten that fall due holds the next read for four.
+    for (int i = 0; i < 610; ++i) (void)m.read32(0x1000);
+    CHECK(m.takeCyclePenalty() == 610 * 2 + 10 * 4);
+    // ROM is not refreshed.
+    for (int i = 0; i < 610; ++i) (void)m.read32(0x40800000u);
+    CHECK(m.takeCyclePenalty() == 610 * 2);
+}
+
 TEST_CASE("SE/30 bus timing: an instruction fetched from memory is a memory cycle, one from the cache is not") {
     // The quiet ROM, with a loop of three instructions at $08-$11.
     std::vector<u8> rom = quietRom();
@@ -167,7 +181,7 @@ TEST_CASE("SE/30 bus timing: an instruction fetched from memory is a memory cycl
         for (int i = 0; i < instructions; ++i) m.stepInstruction();
         return static_cast<int>(m.totalCycles() - at);
     };
-    // Caches off: the processor model fetches a word at a time.
+    // Caches off: every long word of code is a cycle of four clocks.
     Se30Machine off(rom, banks(1, 0));
     (void)clocksFor(off, 12);                          // into the loop
     const int uncached = clocksFor(off, 30);           // ten times round
@@ -176,11 +190,14 @@ TEST_CASE("SE/30 bus timing: an instruction fetched from memory is a memory cycl
     on.cpu().cacr = 0x00000001;
     (void)clocksFor(on, 12);
     const int cached = clocksFor(on, 30);
-    // Five words a round, two clocks a word: four for a long word of code.
-    CHECK(uncached - cached == 10 * 5 * 2);
+    // The manual's times without a cache (MC68030UM 11.5) are 4 for each ORI
+    // with one fetch and 6 for the branch with two, each fetch two clocks
+    // longer here: 6 + 6 + 10 a round, against 4 + 4 + 6 from the cache.
+    CHECK(cached == 10 * 14);
+    CHECK(uncached == 10 * 22);
     // The first time through fresh code with the cache on, a long word (one
-    // ORI.B #0,D0) is one cycle of four clocks, none of which the
-    // processor's own time for the instruction holds.
+    // ORI.B #0,D0) is one cycle of four clocks. Two of them pass while the
+    // processor works, so the other two are what the fetch adds.
     Se30Machine cold(quietRom(), banks(1, 0));
     cold.cpu().cacr = 0x00000001;
     (void)clocksFor(cold, 4);
@@ -195,7 +212,7 @@ TEST_CASE("SE/30 bus timing: an instruction fetched from memory is a memory cycl
         if (pc == 0x08) oriCached = c;
     }
     REQUIRE(oriCached > 0);
-    CHECK(coldTen == 10 * (oriCached + 4));
+    CHECK(coldTen == 10 * (oriCached + 2));
 }
 
 TEST_CASE("SE/30 SCSI: the chip's data request is VIA2's CA2 and its interrupt CB2, both high when asserted") {

@@ -31,6 +31,7 @@ u32 CpuOps040::indexExtension(M68040& c, u32 base) {
     // index; BD size (bits 5-4): 01 null, 10 word, 11 long. I/IS (bits 2-0)
     // selects memory indirection and the outer displacement size.
     c.lastEaFull030_ = c.is68030();
+    c.lastEaIndirect030_ = (ext & 7) != 0;
     if (!c.is68030()) c.eaExtra_ += 2; // 040 full-format parse
     if (ext & 0x0080) base = 0;
     u32 bd = 0;
@@ -74,7 +75,7 @@ u32 CpuOps040::indexExtension(M68040& c, u32 base) {
 }
 
 u32 CpuOps040::calcEA(M68040& c, int mode, int reg, int size) {
-    if (c.is68030()) c.lastEaFull030_ = false;
+    if (c.is68030()) c.lastEaFull030_ = c.lastEaIndirect030_ = false;
     switch (mode) {
     case 2:
         return c.a[reg];

@@ -222,7 +222,8 @@ int CpuOps040::opAbcdSbcd(M68040& c, u16 op) {
     const u8 t0 = c.rd8(calcEA(c, 4, rx, 0));
     const u8 r = isAbcd ? abcdByte040(c, s, t0) : sbcdByte040(c, s, t0);
     c.wr8(c.a[rx], r);
-    return c.is68030() ? 13 : 4;
+    c.fetchLast030_ = true;
+    return timed030(c, 2, 1, c.is68030() ? 13 : 4);
 }
 
 int CpuOps040::opNbcd(M68040& c, u16 op) {

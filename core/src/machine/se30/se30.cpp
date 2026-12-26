@@ -71,8 +71,11 @@ constexpr int kWatchdogClocks = 689;
 // 11.5): what one instruction's last bus cycle and the next one's start
 // share, and the clock an operand found in the data cache saves. The real
 // machine's Speedometer 3.06 figures are in the dossier, "Speed".
+// Refreshing the RAM takes one of its cycles every 15.6 microseconds (the
+// same guide, ch. 5); the processor waits if it asks for the RAM meanwhile.
 constexpr int kNominalCycle = 2;
 constexpr int kMemoryCycle = 4;
+constexpr u64 kRefreshClocks = 244;
 constexpr int kDeviceCycle = 4;
 constexpr int kSoundReadCycle = 5;
 constexpr int kSoundWriteCycle = 4;
@@ -266,7 +269,8 @@ void Se30Machine::resetPeripherals() {
     secondPulseLines_ = 0;
     busWaitClocks_ = 0;
     serialFreeAt_ = 0;
-    fetchesCounted_ = cpu_.cacheStats030().instructionMisses;
+    refreshDue_ = kRefreshClocks;
+    ramFreeAt_ = 0;
     updateIpl();
 }
 
@@ -284,7 +288,6 @@ void Se30Machine::reset() {
     audioOut_.clear();
     audioStereo_.clear();
     cpu_.reset();
-    fetchesCounted_ = 0;      // the processor's own counts start again with it
     systemHeapSeen_ = 0;
 }
 
@@ -350,12 +353,7 @@ int Se30Machine::serialCycleClocks() {
 }
 
 int Se30Machine::takeCyclePenalty() {
-    // An instruction fetch the 68030's cache could not answer was a memory
-    // cycle too, and the processor's times count none of it: the two clocks
-    // every other access already carries are added here.
-    const u64 fetches = cpu_.cacheStats030().instructionMisses;
-    const int clocks = busWaitClocks_ + static_cast<int>(fetches - fetchesCounted_) * kNominalCycle;
-    fetchesCounted_ = fetches;
+    const int clocks = busWaitClocks_;
     busWaitClocks_ = 0;
     return clocks;
 }
@@ -481,17 +479,37 @@ bool Se30Machine::deviceWrite8(u32 addr, u8 value) {
     return false;
 }
 
+// One cycle of the RAM. A refresh starts when it is due or when the cycle
+// then running ends, and one that came and went since costs nothing.
+void Se30Machine::chargeRam() {
+    u64 now = std::max(totalCycles_ + static_cast<u64>(std::max(busWaitClocks_, 0)), ramFreeAt_);
+    if (now >= refreshDue_) {
+        const u64 done = std::max(refreshDue_, ramFreeAt_) + kMemoryCycle;
+        refreshDue_ += kRefreshClocks * (1 + (now - refreshDue_) / kRefreshClocks);
+        if (done > now) {
+            busWaitClocks_ += static_cast<int>(done - now);
+            now = done;
+        }
+    }
+    ramFreeAt_ = now + kMemoryCycle;
+    busWaitClocks_ += kMemoryCycle - kNominalCycle;
+}
+
 // The six bus functions. RAM and ROM are 32 bits wide: one cycle whatever
 // the operand's size. Everything else is an 8-bit port: one cycle a byte,
 // at consecutive addresses, each already counted where the device answered.
 // A cycle nobody answers is ended by the watchdog.
 void Se30Machine::chargeAccess(u32 addr) {
+    if (addr < kRamSpaceEnd && !overlay_) {
+        chargeRam();
+        return;
+    }
     busWaitClocks_ += (addr < kRomEnd ? kMemoryCycle : 0) - kNominalCycle;
 }
 
 u8 Se30Machine::read8(u32 addr) {
     if (identityRam_ && !overlay_ && addr < ram_.size()) {
-        busWaitClocks_ += kMemoryCycle - kNominalCycle;
+        chargeRam();
         return ram_[addr];
     }
     u8 v = 0;
@@ -502,7 +520,7 @@ u8 Se30Machine::read8(u32 addr) {
 
 u16 Se30Machine::read16(u32 addr) {
     if (identityRam_ && !overlay_ && addr < ram_.size() && ram_.size() - addr >= 2) {
-        busWaitClocks_ += kMemoryCycle - kNominalCycle;
+        chargeRam();
         return static_cast<u16>((ram_[addr] << 8) | ram_[addr + 1]);
     }
     u8 hi = 0, lo = 0;
@@ -516,7 +534,7 @@ u16 Se30Machine::read16(u32 addr) {
 
 u32 Se30Machine::read32(u32 addr) {
     if (identityRam_ && !overlay_ && addr < ram_.size() && ram_.size() - addr >= 4) {
-        busWaitClocks_ += kMemoryCycle - kNominalCycle;
+        chargeRam();
         return be32(&ram_[addr]);
     }
     u32 v = 0;
@@ -531,7 +549,7 @@ u32 Se30Machine::read32(u32 addr) {
 
 void Se30Machine::write8(u32 addr, u8 value) {
     if (identityRam_ && !overlay_ && addr < ram_.size()) {
-        busWaitClocks_ += kMemoryCycle - kNominalCycle;
+        chargeRam();
         ram_[addr] = value;
         return;
     }
@@ -541,7 +559,7 @@ void Se30Machine::write8(u32 addr, u8 value) {
 
 void Se30Machine::write16(u32 addr, u16 value) {
     if (identityRam_ && !overlay_ && addr < ram_.size() && ram_.size() - addr >= 2) {
-        busWaitClocks_ += kMemoryCycle - kNominalCycle;
+        chargeRam();
         ram_[addr] = static_cast<u8>(value >> 8);
         ram_[addr + 1] = static_cast<u8>(value);
         return;
@@ -555,7 +573,7 @@ void Se30Machine::write16(u32 addr, u16 value) {
 
 void Se30Machine::write32(u32 addr, u32 value) {
     if (identityRam_ && !overlay_ && addr < ram_.size() && ram_.size() - addr >= 4) {
-        busWaitClocks_ += kMemoryCycle - kNominalCycle;
+        chargeRam();
         ram_[addr] = static_cast<u8>(value >> 24);
         ram_[addr + 1] = static_cast<u8>(value >> 16);
         ram_[addr + 2] = static_cast<u8>(value >> 8);

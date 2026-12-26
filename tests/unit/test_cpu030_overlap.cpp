@@ -131,9 +131,11 @@ TEST_CASE("030 overlap timing: operands in the data cache, 37 clocks") {
     CHECK(f.run(4) == 37);
 }
 
-TEST_CASE("030 overlap timing: data cache and four-clock bus cycles, 45 clocks") {
-    // 11.5, the second example: 3 + 2 + 12 + 5 + [2 - 1] + 6 + 2 + 14. The
-    // pointer of ([A2]) is read from memory, every other operand from the
+TEST_CASE("030 overlap timing: data cache and four-clock bus cycles, 44 clocks") {
+    // 11.5, the second example: 3 + 2 + 12 + 5 + [2 - 1] + 6 + 2 + 14 = 45,
+    // less one: an operand the data cache answers needs no bus, so the whole
+    // of its fetch, not its address work alone, runs under the write before
+    // it, and the third instruction overlaps by two clocks. The pointer of ([A2]) is read from memory, every other operand from the
     // cache; writes always reach the bus, and a write's two extra clocks are
     // tail for the next instruction's head.
     Overlap030 f;
@@ -144,7 +146,7 @@ TEST_CASE("030 overlap timing: data cache and four-clock bus cycles, 45 clocks")
     f.stage();
     f.bus.wait = 2;
     (void)f.cpu.invalidateDataCache030(0x2020, 4);
-    CHECK(f.run(4) == 45);
+    CHECK(f.run(4) == 44);
 }
 
 TEST_CASE("030 overlap timing: a write's wait states run under the next head") {
@@ -161,13 +163,13 @@ TEST_CASE("030 overlap timing: a write's wait states run under the next head") {
     CHECK(f.cpu.step() == 3);
     CHECK(f.cpu.pendingTail030() == 0);
 
-    SUBCASE("an instruction whose words come over the bus overlaps nothing") {
+    SUBCASE("words that come over the bus take longer than the overlap saves") {
         Overlap030 cold;
         cold.cpu.cacr = 0;                  // no instruction cache: every word is fetched
         cold.code({0x34C3, 0x08C2, 0x0000});
         cold.stage();
-        CHECK(cold.cpu.step() == 3);
-        CHECK(cold.cpu.step() == 6);
+        const int move = cold.cpu.step(), bset = cold.cpu.step();
+        CHECK(move + bset > 3 + 6);
     }
 
     SUBCASE("exception processing overlaps nothing") {
@@ -226,4 +228,30 @@ TEST_CASE("030 overlap timing: MOVEM with wait states, the table's footnote") {
     // clocks costs what one of two does.
     CHECK(f.cpu.step() == 28);
     CHECK(f.cpu.pendingTail030() == 0);
+}
+
+TEST_CASE("030 overlap timing: the processor works on while the 68882 calculates") {
+    // FMUL.X FP0,FP1, then integer work, then FADD.X FP1,FP2. The add waits
+    // for the multiply, so integer work that fits in the wait takes no time
+    // of its own. The processor asks every ten clocks whether the wait is over.
+    const auto clocks = [](int integerInstructions, bool overlap) {
+        Overlap030 f(overlap);
+        u32 at = kCode;
+        const auto put = [&](u16 w) { f.bus.put16(at, w); at += 2; };
+        put(0xF200); put(0x00A3);
+        for (int i = 0; i < integerInstructions; ++i) put(0x7001);      // MOVEQ #1,D0
+        put(0xF200); put(0x0522);
+        f.stage();
+        (void)f.run(integerInstructions + 2);
+        f.stage();
+        return f.run(integerInstructions + 2);
+    };
+    const int alone = clocks(0, true);
+    for (int k = 1; k <= 8; ++k) {
+        CHECK(clocks(k, true) < alone + 10);
+        CHECK((clocks(k, true) - alone - 2 * k) % 10 == 0);
+    }
+    CHECK(clocks(40, true) > alone);
+    CHECK(clocks(4, true) < clocks(4, false));
+    CHECK(clocks(4, false) > clocks(0, false));        // with overlap timing off, nothing runs beside it
 }

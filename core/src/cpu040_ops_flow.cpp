@@ -40,7 +40,10 @@ int CpuOps040::opDbcc(M68040& c, u16 op) {
     const int reg = op & 7;
     const u32 base = c.pc;
     const s32 disp = static_cast<s16>(c.fetch16());
-    if (testCond(c, (op >> 8) & 15)) return timed030(c, 6, 0, c.is68030() ? 6 : 4);
+    if (testCond(c, (op >> 8) & 15)) {
+        c.refetch030_ = true;
+        return timed030(c, 6, 0, c.is68030() ? 6 : 4);
+    }
 
     const u16 count = static_cast<u16>((c.d[reg] & 0xFFFF) - 1);
     writeSized(c.d[reg], count, 1);
@@ -48,6 +51,7 @@ int CpuOps040::opDbcc(M68040& c, u16 op) {
         jumpTo(c, base + static_cast<u32>(disp));
         return timed030(c, 6, 0, c.is68030() ? 6 : 3);
     }
+    c.refetch030_ = true;            // it had begun on the loop's top
     return timed030(c, 10, 0, c.is68030() ? 10 : 4);
 }
 

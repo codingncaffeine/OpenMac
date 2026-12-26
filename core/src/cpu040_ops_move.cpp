@@ -45,7 +45,8 @@ int CpuOps040::opMove(M68040& c, u16 op) {
         // MC68030UM 11.6.6.  Destination modes have operation timings of
         // their own; a memory source can overlap the destination head with
         // the tail of its fetch stage.
-        const bool sourceRegister = srcMode <= 1;
+        const bool sourceRegister = srcMode <= 1 ||
+            (c.overlapTiming030_ && srcIdx == 11);
         const int dstIdx = eaIndex(dstMode, dstReg);
         static constexpr int dstBase[12] = {
             2, 2, 3, 3, 4, 4, 6, 4, 6, 4, 6, 0
@@ -59,10 +60,14 @@ int CpuOps040::opMove(M68040& c, u16 op) {
         int base = dstBase[dstIdx];
         if (!sourceRegister && (dstIdx == 2 || dstIdx == 3)) base = 4;
         if (c.overlapTiming030_) {
+            if (c.lastEaFull030_ && !c.lastEaIndirect030_) base += 2;
             // The processor works the overlap out itself, from the source
             // stage's tail as it came out. From a register the first three
             // memory destinations have no head and a tail of 1, 1 and 2.
+            // An immediate source times the same, and the store of any other
+            // comes before the operation's own fetch.
             const bool plain = sourceRegister && dstIdx >= 2 && dstIdx <= 4;
+            c.fetchLast030_ = !plain;
             return timed030(c, plain ? 0 : dstHead[dstIdx],
                             plain ? (dstIdx == 4 ? 2 : 1) : 0, srcTime + base);
         }
@@ -90,6 +95,7 @@ int CpuOps040::opMoveFromSR(M68040& c, u16 op) {
     }
     const u32 addr = calcEA(c, mode, reg, 1);
     c.wr16(addr, c.sr_);
+    c.fetchLast030_ = true;
     if (c.is68030()) return timed030(c, 2, 0, 4 + eaCalcTime030(c, eaIndex(mode, reg)));
     return 3 + eaTime(eaIndex(mode, reg));
 }
@@ -103,6 +109,7 @@ int CpuOps040::opMoveFromCCR(M68040& c, u16 op) {
     }
     const u32 addr = calcEA(c, mode, reg, 1);
     c.wr16(addr, ccr);
+    c.fetchLast030_ = true;
     if (c.is68030()) return timed030(c, 2, 0, 4 + eaCalcTime030(c, eaIndex(mode, reg)));
     return 2 + eaTime(eaIndex(mode, reg));
 }
@@ -120,6 +127,7 @@ int CpuOps040::opMoveToSR(M68040& c, u16 op) {
     const int mode = (op >> 3) & 7, reg = op & 7;
     const u32 v = readEA(c, mode, reg, 1);
     c.setSR(static_cast<u16>(v));
+    c.refetch030_ = true;
     if (c.is68030()) return 8 + eaFetchTime030(c, eaIndex(mode, reg), 1);
     return 9 + eaTime(eaIndex(mode, reg));
 }
@@ -267,7 +275,10 @@ int CpuOps040::movemTime030(M68040& c, bool, int n, int cc) {
     if (!c.overlapTiming030_ || n == 0) return timed030(c, 2, 0, cc);
     const int w = std::min(c.writePenalty030_, 2);
     c.lastAccessWrite030_ = false;      // the tail below is the whole of it
-    return timed030(c, 2, (n - 1) * w, cc - w);
+    // With the data cache on each store after the first starts a clock late.
+    const int gaps = (c.cacr & 0x00000100u) != 0 ? n - 1 : 0;
+    c.storeGaps030_ = gaps;
+    return timed030(c, 2, (n - 1) * w, cc - w + gaps);
 }
 
 int CpuOps040::opMovem(M68040& c, u16 op) {

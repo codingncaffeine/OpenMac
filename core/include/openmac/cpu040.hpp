@@ -206,11 +206,51 @@ public:
     // saves a clock, and a longer bus cycle lengthens the tail it ends. With
     // this on, step() returns times worked out that way; off, the tables'
     // plain sums, as before. A board asks for it when it is built.
-    void setOverlapTiming030(bool on) { overlapTiming030_ = on; prevTail030_ = 0; }
+    // An instruction word the cache cannot answer is timed the same way
+    // (11.2.2, 11.3.3, figures 11-4 and 11-5): the processor fetches a long
+    // word at a time, keeps it for its second half, and goes on working
+    // under the fetch until it needs the next one.
+    void setOverlapTiming030(bool on) {
+        overlapTiming030_ = on;
+        prevTail030_ = 0;
+        prevFetch030_ = 0;
+        fpuBusy030_ = 0;
+        fpuResult030_ = 0;
+        flushed030_ = true;
+        fetched030_[0].valid = fetched030_[1].valid = false;
+    }
     bool overlapTiming030() const { return overlapTiming030_; }
     // The tail the last instruction left for the next one (saved state).
     int pendingTail030() const { return prevTail030_; }
     void setPendingTail030(int clocks) { prevTail030_ = clocks; }
+    // All that one instruction leaves for the next, for a saved state: the
+    // tail, the clocks an instruction fetch still runs, whether the next
+    // instruction is a jump's target; and the long word last fetched.
+    // What the coprocessor still has to do, and the registers it does it to.
+    int pendingFpu030() const { return fpuBusy030_ | (fpuResult030_ << 16); }
+    void setPendingFpu030(int packed) {
+        fpuBusy030_ = packed & 0xFFFF;
+        fpuResult030_ = (packed >> 16) & 0xFF;
+    }
+    int pendingTiming030() const {
+        return (prevTail030_ & 0xFFFF) | ((prevFetch030_ & 0x3FFF) << 16) |
+               (flushed030_ ? 0x40000000 : 0);
+    }
+    void setPendingTiming030(int packed) {
+        prevTail030_ = packed & 0xFFFF;
+        prevFetch030_ = (packed >> 16) & 0x3FFF;
+        flushed030_ = (packed & 0x40000000) != 0;
+    }
+    // The long word an instruction word is taken from, and the one after it,
+    // which the processor asks for ahead of need.
+    struct FetchedLong030 {
+        u32 at = 0;
+        u32 fc = 0;
+        u32 data = 0;
+        bool valid = false;
+        bool holds(u32 where, u32 space) const { return valid && at == where && fc == space; }
+    };
+    FetchedLong030& fetchedLong030(int which) { return fetched030_[which & 1]; }
 
 private:
     friend struct CpuOps040;
@@ -297,6 +337,7 @@ private:
     // Extra clocks accumulated during EA evaluation (full-format extension
     // words, memory indirection); step() adds them to the handler's return.
     int eaExtra_ = 0;
+    bool lastEaIndirect030_ = false; // and it went through a pointer in memory
     bool lastEaFull030_ = false; // last EA used a full extension-word format
     bool fpuUsed_ = false; // FSAVE pushes NULL until the FPU has executed something
 
@@ -312,14 +353,34 @@ private:
         bool plusOpHead = false;   // the tables' "n + op head"
         int head = 0;
         int tail = 0;              // as it came out: cache hit and wait states in
+        int cycles = 0;            // the table's time, a cache hit's clock off
+        int base = 0;              // the table's time as printed
+        int penalty = 0;           // clocks its bus cycles took beyond two each
+        int accesses = 0;          // operands read or written up to its end
+        int words = 0;             // instruction words it took after the first
+        bool operand = false;      // it reads an operand
+        bool hit = false;          // which the data cache answered
+        bool full = false;         // full extension-word format
     };
+    void stage030(bool plusOpHead, int head, int tail, int cycles, int base, bool operand);
+    int operandStage030(int head, int tail, int cycles);
+    void flushFetch030();
+    void noteAccess030();
     int settleTiming030(int cycles);
+    u16 fetchWord030(u32 at, u32 fc);
+    int fetchLong030(FetchedLong030& into, u32 where, u32 fc);
     int fetchStage030(int head, int tail);
     u32 dataRead030(u32 addr, int size);
     void dataWrite030(u32 addr, u32 value, int size);
     bool overlapTiming030_ = false;
     int prevTail030_ = 0;          // what the last instruction left running
     int opHead030_ = 0;
+    int fpuHead030_ = 0;           // clocks this one can run beside the coprocessor's last
+    int fpuTail030_ = 0;           // and those it leaves the coprocessor at work
+    bool fpuBeside030_ = false;    // it never waits for the last one
+    int fpuTarget030_ = 0;         // the registers it writes, one bit each
+    int fpuBusy030_ = 0;           // clocks the coprocessor still works
+    int fpuResult030_ = 0;         // and the registers it will write then
     int opTail030_ = 0;
     Stage030 ea030_{};
     int readPenalty030_ = 0;       // clocks beyond two of the last operand read
@@ -327,6 +388,22 @@ private:
     bool readHit030_ = false;      // the last operand read came from the data cache
     bool lastAccessWrite030_ = false;
     bool fetchedFromBus030_ = false;   // an instruction word needed a bus cycle
+    static constexpr int kFetchWords030 = 12;
+    int fetchCost030_[kFetchWords030]{};   // each word's bus cycle, 0 without one
+    int fetchCount030_ = 0;
+    int fetchPenalty030_ = 0;      // clocks beyond two of all those cycles
+    int dataAccesses030_ = 0;
+    int accessPenalty030_[3]{};    // clocks beyond two up to each of the first
+    int storeGaps030_ = 0;         // clocks a run of stores waits between them
+    bool fetchLast030_ = false;    // the operation's own fetch follows its write
+    int prevFetch030_ = 0;         // clocks a fetch runs past the last instruction
+    bool flushed030_ = true;       // the next instruction does not follow on
+    u32 fetchNext030_ = 0;
+    FetchedLong030 fetched030_[2];
+    int fetchWait030_ = 0;         // clocks a word not asked for ahead took
+    bool refetch030_ = false;      // the instruction empties the pipe itself
+    int searchClocks030_ = 0;      // table searches (11.7), start to end
+    int searchPenalty030_ = 0;     // and what the board reported of them
     bool exception030_ = false;        // exception processing: nothing overlaps it
 
     // Software ATC: direct-mapped, tag = vpn | super, per-entry write and
